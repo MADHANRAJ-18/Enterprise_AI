@@ -321,6 +321,9 @@ def optimize_citations(
     chunks: List[Any],
     min_similarity: float = 0.25,
     max_citations: int = 4,
+    query: Optional[str] = None,
+    calc_expression: Optional[str] = None,
+    calc_result: Optional[Any] = None,
 ) -> List[DocumentChunk]:
     """
     Filter, clean, and deduplicate citation chunks to return ONLY necessary documents.
@@ -419,11 +422,30 @@ def optimize_citations(
         
         # Extract ALL grounded evidence spans supporting the answer
         grounded_spans = extract_grounded_evidence_spans(full_text, answer_text)
-        evidence_span_models = [EvidenceSpan(**s) for s in grounded_spans]
+        if not grounded_spans and chunks:
+            # Check if this chunk supports calculation operands
+            if calc_expression:
+                from services.claim_verification import extract_chunk_spans, _find_calc_operand_spans
+                c_spans = extract_chunk_spans(c)
+                op_spans, _ = _find_calc_operand_spans(calc_expression, c_spans, set())
+                if op_spans:
+                    grounded_spans = [{"text": s.text, "score": s.score} for s in op_spans]
+
+        # Do not include chunks that do not support any answer claim
+        if not grounded_spans:
+            continue
+
+        evidence_span_models = [
+            EvidenceSpan(
+                text=str(s["text"]),
+                score=float(s["score"]) if s.get("score") is not None else None,
+            )
+            for s in grounded_spans
+        ]
         
-        # Construct source_text and preview
-        source_text = "\n".join(s["text"] for s in grounded_spans) if grounded_spans else full_text[:300].strip()
-        preview = grounded_spans[0]["text"] if grounded_spans else full_text[:300].strip()
+        # Construct source_text and preview from supporting evidence spans only (never raw chunk)
+        source_text = "\n".join(str(s["text"]) for s in grounded_spans)
+        preview = str(grounded_spans[0]["text"])
         
         scope = str(getattr(c, "scope", "company") or "company")
         user_id = getattr(c, "user_id", None)
@@ -432,7 +454,7 @@ def optimize_citations(
 
         final_citations.append(
             DocumentChunk(
-                source_index=new_idx,
+                source_index=len(final_citations) + 1,
                 document_id=doc_id,
                 chunk_id=chunk_id,
                 file_name=file_name,

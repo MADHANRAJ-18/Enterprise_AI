@@ -20,6 +20,14 @@ _SUMMARIZE_KEYWORDS = {
 
 }
 
+_CONVERSATIONAL_KEYWORDS = {
+    "hi", "hello", "hey", "heya", "hola", "hi there", "hello there",
+    "good morning", "good afternoon", "good evening", "howdy",
+    "thanks", "thank you", "bye", "goodbye", "who are you", "what can you do",
+    "help", "sup", "yo", "how are you", "what are you", "what is this",
+    "nice to meet you", "greetings"
+}
+
 _COMPARISON_KEYWORDS = {
 
     "compare", "comparison", "contrast", "difference", "differences",
@@ -64,19 +72,42 @@ _COMPANY_KEYWORDS = {
 
 }
 
+_CALCULATION_KEYWORDS = {
+
+    "calculate", "calculation", "how much is", "what is",
+
+    "percent", "percentage", "% of", "how many",
+
+    "add", "subtract", "multiply", "divide",
+
+    "sum of", "total of", "difference between",
+
+    "average", "ratio", "per employee", "per month",
+
+    "annual cost", "monthly cost", "revenue per",
+
+    "increase from", "decrease from", "growth",
+
+    "+ ", "- ", "* ", "/ ",
+
+}
+
 _COORD_SYSTEM_PROMPT = """You are a routing classifier for an Enterprise Knowledge Assistant.
 Classify the user query into EXACTLY ONE intent and ONE scope.
 
 INTENT options:
+- conversational      : greetings, pleasantries, or general assistant introductions (hi, hello, who are you)
 - question_answering  : direct factual question needing a specific answer
 - summarization       : request to summarize one or more documents
 - comparison          : request to compare multiple documents or policies
 - gap_analysis        : compare employee workspace documents against company standards
+- calculation         : query requires arithmetic or mathematical computation (percentages, totals, differences, averages, ratios)
 
 SCOPE options:
 - company    : query is about shared company knowledge (policies, guidelines, standards)
 - workspace  : query is about the employee's own private documents/projects
 - both       : query requires BOTH company knowledge AND employee workspace (typical for gap_analysis)
+- none       : no document context is needed (e.g., greetings or pure arithmetic from user-supplied numbers)
 
 Reply ONLY in this exact JSON format (no markdown, no explanation):
 {"intent": "<intent>", "scope": "<scope>"}"""
@@ -93,17 +124,13 @@ async def coordinator_node(state: AgentState) -> AgentState:
 
         return {**state, "intent": "question_answering", "retrieval_scope": "company"}
 
-    intent, scope = await _llm_classify(query, state.get("conversation_history", []))
-
-    if not intent or not scope:
-        logger.info("Coordinator: LLM classification failed — using keyword heuristic")
-
-        intent, scope = _heuristic_classify(query)
+    # Fast-path heuristic classification avoids an expensive extra LLM call
+    intent, scope = _heuristic_classify(query)
 
     if intent == "gap_analysis" and scope != "both":
         scope = "both"
 
-    logger.info("Coordinator: intent=%s | scope=%s", intent, scope)
+    logger.info("Coordinator: intent=%s | scope=%s (fast heuristic)", intent, scope)
 
     return {**state, "intent": intent, "retrieval_scope": scope}
 
@@ -158,9 +185,9 @@ async def _llm_classify(
 
         scope  = parsed.get("scope", "").strip().lower()
 
-        valid_intents = {"question_answering", "summarization", "comparison", "gap_analysis"}
+        valid_intents = {"conversational", "question_answering", "summarization", "comparison", "gap_analysis", "calculation"}
 
-        valid_scopes  = {"company", "workspace", "both"}
+        valid_scopes  = {"company", "workspace", "both", "none"}
 
         if intent in valid_intents and scope in valid_scopes:
             return intent, scope
@@ -176,6 +203,7 @@ async def _llm_classify(
 
 def _heuristic_classify(query: str) -> tuple[str, str]:
     q = query.lower()
+    norm_q = q.strip().strip("!?.,")
 
     has_workspace = any(kw in q for kw in _WORKSPACE_KEYWORDS)
 
@@ -185,7 +213,32 @@ def _heuristic_classify(query: str) -> tuple[str, str]:
 
     has_gap       = any(kw in q for kw in _GAP_KEYWORDS)
 
-    has_summarize = any(kw in q for kw in _SUMMARIZE_KEYWORDS)
+    import re as _re
+    has_summarize = (
+        any(kw in q for kw in _SUMMARIZE_KEYWORDS)
+        or bool(_re.search(r'\bsumm?[aeiou]*r[a-z]*\b', q))
+        or "explain the document" in q
+        or "about the document" in q
+    )
+
+    has_calc      = any(kw in q for kw in _CALCULATION_KEYWORDS)
+    has_numbers   = bool(_re.search(r'\d+', q))
+
+    is_conversational_phrase = (
+        norm_q in _CONVERSATIONAL_KEYWORDS
+        or len(norm_q) <= 2
+        or any(norm_q.startswith(g) for g in ["hi ", "hello ", "hey ", "good morning", "good afternoon", "good evening"])
+    )
+
+    is_conversational = (
+        is_conversational_phrase
+        and not has_summarize
+        and not has_compare
+        and not has_calc
+        and not has_numbers
+        and not has_company
+        and not has_workspace
+    )
 
     is_gap_analysis = (
 
@@ -197,7 +250,22 @@ def _heuristic_classify(query: str) -> tuple[str, str]:
 
     )
 
-    if is_gap_analysis:
+    is_calculation = (
+
+        has_calc and has_numbers
+
+        and not is_gap_analysis
+
+        and not has_compare
+
+        and not has_summarize
+
+    )
+
+    if is_conversational:
+        intent = "conversational"
+
+    elif is_gap_analysis:
         intent = "gap_analysis"
 
     elif has_compare:
@@ -206,10 +274,16 @@ def _heuristic_classify(query: str) -> tuple[str, str]:
     elif has_summarize:
         intent = "summarization"
 
+    elif is_calculation:
+        intent = "calculation"
+
     else:
         intent = "question_answering"
 
-    if intent == "gap_analysis":
+    if intent == "conversational":
+        scope = "none"
+
+    elif intent == "gap_analysis":
         scope = "both"
 
     elif has_workspace and has_company:
@@ -217,6 +291,9 @@ def _heuristic_classify(query: str) -> tuple[str, str]:
 
     elif has_workspace:
         scope = "workspace"
+
+    elif intent == "calculation" and not has_company:
+        scope = "none"
 
     else:
         scope = "company"

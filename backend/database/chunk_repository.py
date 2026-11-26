@@ -30,7 +30,7 @@ def save_chunks(
             "chunk_index": c["chunk_index"],
             "chunk_text":  c["chunk_text"],
             "token_count": c.get("token_count", 0),
-            "char_count":  c.get("char_count", len(c["chunk_text"])),
+            
             "page_number": c.get("page_number"),
             "category":    category,
             "scope":       scope,

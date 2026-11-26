@@ -16,16 +16,23 @@ const API_BASE_URL = import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BA
 /**
  * Helper to fetch with clear error messages on network/connection failure.
  */
-async function safeFetch(url, options = {}) {
+async function safeFetch(url, options = {}, timeoutMs = 120_000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+
   let res
   try {
-    res = await fetch(url, options)
+    res = await fetch(url, { ...options, signal: controller.signal })
   } catch (err) {
+    clearTimeout(timer)
+    if (err.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. The AI pipeline is still processing — please try again.`)
+    }
     // If the server is momentarily reloading/starting, retry once after 600ms
     if (err.name === 'TypeError' || err.message?.includes('Failed to fetch')) {
       try {
         await new Promise((resolve) => setTimeout(resolve, 600))
-        res = await fetch(url, options)
+        res = await fetch(url, { ...options, signal: controller.signal })
       } catch (_) {
         throw new Error(`Cannot connect to AI backend at ${API_BASE_URL}. Please ensure the Python FastAPI server is running on port 8000.`)
       }
@@ -33,6 +40,8 @@ async function safeFetch(url, options = {}) {
       throw err
     }
   }
+
+  clearTimeout(timer)
 
   if (!res.ok) {
     let detail = `HTTP ${res.status}`
@@ -76,6 +85,146 @@ export async function sendChatMessage(message, conversationHistory = [], options
     headers: { 'Content-Type': 'application/json' },
     body:    JSON.stringify(payload),
   })
+}
+
+// ── Module 7: LangGraph Multi-Agent chat ──────────────────────
+
+/**
+ * Multi-agent orchestrated chat via LangGraph pipeline.
+ * Routes through: Coordinator → Retrieval → Summarizer/Comparison → Citation → Answer
+ *
+ * @param {string} message
+ * @param {Object} options  { user_id, company_id, conversation_id, scope, conversation_history }
+ * @returns {Promise<AgentChatResponse>}
+ */
+export async function sendAgentMessage(message, options = {}) {
+  const payload = {
+    message:              message.trim(),
+    user_id:              options.user_id              || 'anonymous',
+    company_id:           options.company_id           || 'default',
+    conversation_id:      options.conversation_id      || null,
+    scope:                options.scope                || 'company',
+    document_ids:         options.document_ids         || null,
+    conversation_history: options.conversation_history || null,
+  }
+
+  return safeFetch(`${API_BASE_URL}/api/agent/chat`, {
+    method:  'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body:    JSON.stringify(payload),
+  }, 120_000)  // 120s: multi-agent pipeline makes multiple sequential LLM calls
+}
+
+/**
+ * Stream a multi-agent chat response via SSE (POST /api/agent/chat/stream).
+ *
+ * Unlike sendAgentMessage this never returns a promise value — instead it fires
+ * callbacks as events arrive so the UI can update incrementally.
+ *
+ * @param {string} message
+ * @param {Object} options  { user_id, company_id, conversation_id, scope, document_ids,
+ *                            conversation_history, signal,
+ *                            onStatus, onToken, onCitations, onDone, onError }
+ *
+ *   onStatus(step, message)       — pipeline node started
+ *   onToken(text)                 — next word / chunk of the answer
+ *   onCitations(citations)        — array of citation objects
+ *   onDone(meta)                  — final metadata object
+ *   onError(errorMessage)         — fatal error
+ */
+export async function streamAgentMessage(message, options = {}) {
+  const {
+    user_id,
+    company_id,
+    conversation_id,
+    scope,
+    document_ids,
+    conversation_history,
+    signal,                 // AbortController.signal for Stop Generating
+    onStatus    = () => {},
+    onToken     = () => {},
+    onCitations = () => {},
+    onDone      = () => {},
+    onError     = () => {},
+  } = options
+
+  const payload = {
+    message:              message.trim(),
+    user_id:              user_id              || 'anonymous',
+    company_id:           company_id           || 'default',
+    conversation_id:      conversation_id      || null,
+    scope:                scope                || 'company',
+    document_ids:         document_ids         || null,
+    conversation_history: conversation_history || null,
+  }
+
+  let res
+  try {
+    res = await fetch(`${API_BASE_URL}/api/agent/chat/stream`, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify(payload),
+      signal,
+    })
+  } catch (err) {
+    if (err.name === 'AbortError') return           // user stopped intentionally
+    onError(`Cannot connect to backend: ${err.message}`)
+    return
+  }
+
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`
+    try { const d = await res.json(); detail = d.detail || d.message || detail } catch (_) {}
+    onError(detail)
+    return
+  }
+
+  const reader  = res.body.getReader()
+  const decoder = new TextDecoder()
+  let   buf     = ''
+
+  const parseSSE = (raw) => {
+    // SSE frames are separated by blank lines; each frame has `event:` and `data:` lines
+    const frames = raw.split(/\n\n+/)
+    for (const frame of frames) {
+      if (!frame.trim()) continue
+      let eventName = 'message'
+      let dataLine  = ''
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim()
+        else if (line.startsWith('data:')) dataLine = line.slice(5).trim()
+        // SSE keep-alive comments (": ping") are silently ignored
+      }
+      if (!dataLine) continue
+      try {
+        const data = JSON.parse(dataLine)
+        if      (eventName === 'status')    onStatus(data.step, data.message)
+        else if (eventName === 'token')     onToken(data.text)
+        else if (eventName === 'citations') onCitations(data.citations)
+        else if (eventName === 'done')      onDone(data)
+        else if (eventName === 'error')     onError(data.message)
+      } catch (_) { /* malformed JSON — skip */ }
+    }
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      // Process complete frames (terminated by \n\n)
+      const boundary = buf.lastIndexOf('\n\n')
+      if (boundary !== -1) {
+        parseSSE(buf.slice(0, boundary + 2))
+        buf = buf.slice(boundary + 2)
+      }
+    }
+    if (buf.trim()) parseSSE(buf)
+  } catch (err) {
+    if (err.name !== 'AbortError') onError(err.message)
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 // ── Module 6: RAG-specific chat (dedicated endpoint) ──────────

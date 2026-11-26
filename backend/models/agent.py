@@ -60,19 +60,17 @@ class AgentChatRequest(BaseModel):
     )
 
     scope: Optional[str] = Field(
-
         default=None,
-
         description=(
-
             "Initial retrieval scope hint: 'company' | 'workspace' | 'both'. "
-
             "The Coordinator agent will override this based on query analysis. "
-
             "Leave null to let the Coordinator decide automatically."
-
         ),
+    )
 
+    document_ids: Optional[List[str]] = Field(
+        default=None,
+        description="Optional list of specific document UUIDs to restrict retrieval to",
     )
 
     top_k: int = Field(
@@ -176,6 +174,14 @@ class AgentChatResponse(BaseModel):
     errors: List[str] = Field(default_factory=list, description="Non-fatal warnings/errors encountered during workflow")
 
     conversation_id: Optional[str] = Field(default=None, description="Conversation UUID if messages were persisted")
+
+    calc_expression: Optional[str]   = Field(default=None, description="Mathematical expression computed by the calculator tool")
+
+    calc_result:     Optional[float]  = Field(default=None, description="Numerical result from the calculator tool")
+
+    calc_error:      Optional[str]   = Field(default=None, description="Error message if calculator execution failed")
+
+    tool_used:       Optional[str]   = Field(default=None, description="Tool invoked during this request (e.g. 'calculator')")
 
 class AgentHealthResponse(BaseModel):
     overall_status: str              = Field(..., description="'healthy' | 'degraded' | 'unhealthy'")

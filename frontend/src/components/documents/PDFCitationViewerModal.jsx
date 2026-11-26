@@ -1,12 +1,17 @@
 /**
  * PDFCitationViewerModal.jsx
  * ─────────────────────────────────────────────────────────────
- * Interactive PDF Citation Viewer with visual text highlighting,
- * automatic page navigation, zoom controls, and smooth auto-scroll.
+ * Option A: Clean Citation Snippet Card alongside PDF Viewer
+ * 
+ * Provides an evidence-grounded side-by-side reading experience:
+ * - Left Panel: Verified Citation Snippet Card displaying exact excerpt,
+ *   source document metadata, page reference, and multi-citation navigation.
+ * - Right Panel: Clean, high-fidelity PDF canvas with page flip, zoom,
+ *   and smooth navigation directly to cited pages.
  * ─────────────────────────────────────────────────────────────
  */
 
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   X,
@@ -15,21 +20,25 @@ import {
   ChevronRight,
   ZoomIn,
   ZoomOut,
-  Maximize2,
   Download,
   AlertCircle,
-  CheckCircle2,
   Loader2,
+  Quote,
+  Copy,
+  Check,
+  PanelLeftClose,
+  PanelLeftOpen,
+  ArrowRight,
   Sparkles,
-  RefreshCw,
+  Layers,
+  BookOpen,
 } from 'lucide-react'
 import * as pdfjsLib from 'pdfjs-dist'
 import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import 'pdfjs-dist/web/pdf_viewer.css'
-import { highlightCitationInTextLayer } from '../../utils/pdfHighlightHelper'
 import { getDocumentFileUrl } from '../../services/documentService'
 
-// Configure PDF.js worker directly bundled via Vite
+// Configure PDF.js worker
 try {
   pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker
 } catch (e) {
@@ -37,27 +46,58 @@ try {
 }
 
 /**
- * @param {object|null} citation   - Selected citation object { document_id, file_name, page_number, full_text, text_preview }
+ * @param {object|null} citation   - Active citation object { document_id, file_name, page_number, source_text, text_preview, all_citations }
  * @param {string}      userId     - Authenticated user ID for permission verification
  * @param {Function}    onClose    - Close callback
  */
 export function PDFCitationViewerModal({ citation, userId, onClose }) {
   const isOpen = !!citation
 
+  // 1. Build list of all related citations for multi-citation navigation
+  const citationsList = useMemo(() => {
+    if (!citation) return []
+    const rawList = citation.all_citations || citation.citations || []
+    if (Array.isArray(rawList) && rawList.length > 0) {
+      return rawList
+    }
+    return [citation]
+  }, [citation])
+
+  // Track active citation index within the list
+  const [activeIndex, setActiveIndex] = useState(0)
+
+  // Reset activeIndex when citation opens or changes externally
+  useEffect(() => {
+    if (!citation) {
+      setActiveIndex(0)
+      return
+    }
+    const idx = citationsList.findIndex(
+      (c) =>
+        c.document_id === citation.document_id &&
+        (c.page_number || c.page || 1) === (citation.page_number || citation.page || 1) &&
+        (c.source_text || c.text_preview || '') === (citation.source_text || citation.text_preview || '')
+    )
+    setActiveIndex(idx >= 0 ? idx : 0)
+  }, [citation, citationsList])
+
+  // Current active citation item
+  const currentCitation = citationsList[activeIndex] || citation
+
+  // UI States
+  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [copied, setCopied] = useState(false)
+  const [expandedExcerpt, setExpandedExcerpt] = useState(false)
+
   // Viewer State
   const [pdfDoc, setPdfDoc] = useState(null)
+  const [loadedDocId, setLoadedDocId] = useState(null)
   const [totalPages, setTotalPages] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
-  const [scale, setScale] = useState(1.2)
+  const [scale, setScale] = useState(1.15)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
   const [resolvedFileUrl, setResolvedFileUrl] = useState(null)
-  const [highlightStats, setHighlightStats] = useState({
-    status: null, // 'success' | 'partial' | 'not_found' | null
-    totalSpans: 0,
-    matchedSpans: 0,
-    domCount: 0,
-  })
 
   // DOM Refs
   const canvasRef = useRef(null)
@@ -65,33 +105,73 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
   const renderTaskRef = useRef(null)
   const containerRef = useRef(null)
 
-  // Determine target page and excerpt from citation
-  const initialPage = citation?.page_number || citation?.page || 1
-  // source_text = focused grounding sentence extracted by backend
-  // full_text  = raw entire chunk (used only as last resort for display, NOT for highlighting)
-  const citationExcerpt = citation?.source_text || citation?.text_preview || citation?.full_text || ''
-  const isPdf = citation?.file_name ? citation.file_name.toLowerCase().endsWith('.pdf') : true
+  // Target page and excerpt
+  const targetDocId = currentCitation?.document_id
+  const citedPageNumber = Number(currentCitation?.page_number || currentCitation?.page || 1)
+  const rawExcerpt =
+    currentCitation?.source_text ||
+    currentCitation?.text_preview ||
+    currentCitation?.full_text ||
+    ''
+  const citationExcerpt = typeof rawExcerpt === 'string' ? rawExcerpt.trim() : ''
+  const fileName = currentCitation?.file_name || 'Document'
+  const isPdf = fileName.toLowerCase().endsWith('.pdf')
 
-  // 1. Fetch secure document URL when modal opens
+  // Copy excerpt to clipboard
+  const handleCopyExcerpt = async () => {
+    if (!citationExcerpt) return
+    try {
+      await navigator.clipboard.writeText(citationExcerpt)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch (e) {
+      console.warn('Failed to copy text:', e)
+    }
+  }
+
+  // Navigate directly to the cited page
+  const handleJumpToCitedPage = () => {
+    if (citedPageNumber > 0 && citedPageNumber <= (totalPages || 1)) {
+      setCurrentPage(citedPageNumber)
+    }
+  }
+
+  // Multi-citation switches
+  const handleNextCitation = () => {
+    if (activeIndex < citationsList.length - 1) {
+      setActiveIndex(activeIndex + 1)
+    }
+  }
+
+  const handlePrevCitation = () => {
+    if (activeIndex > 0) {
+      setActiveIndex(activeIndex - 1)
+    }
+  }
+
+  // 1. Fetch document URL and load PDF when document_id changes
   useEffect(() => {
-    if (!citation || !isOpen) {
+    if (!targetDocId || !isOpen) {
       setPdfDoc(null)
+      setLoadedDocId(null)
       setError(null)
       setResolvedFileUrl(null)
+      return
+    }
+
+    // If already loaded this document, just update current page
+    if (loadedDocId === targetDocId && pdfDoc) {
+      setCurrentPage(citedPageNumber > 0 ? citedPageNumber : 1)
       return
     }
 
     let isMounted = true
     setLoading(true)
     setError(null)
-    setHighlightStats({ status: null, totalSpans: 0, matchedSpans: 0, domCount: 0 })
 
-    // Set initial page from citation
-    setCurrentPage(Number(initialPage) > 0 ? Number(initialPage) : 1)
-
-    async function loadPdfUrl() {
+    async function loadDocument() {
       try {
-        const { url, error: fetchErr } = await getDocumentFileUrl(citation.document_id, userId)
+        const { url, error: fetchErr } = await getDocumentFileUrl(targetDocId, userId)
         if (!isMounted) return
 
         if (fetchErr || !url) {
@@ -102,13 +182,12 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
 
         setResolvedFileUrl(url)
 
-        // If non-PDF, show gentle fallback message
         if (!isPdf) {
           setLoading(false)
+          setLoadedDocId(targetDocId)
           return
         }
 
-        // Load PDF Document via PDF.js
         const loadingTask = pdfjsLib.getDocument({
           url,
           withCredentials: false,
@@ -116,28 +195,37 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
           cMapPacked: true,
         })
 
-        const loadedDoc = await loadingTask.promise
+        const loaded = await loadingTask.promise
         if (!isMounted) return
 
-        setPdfDoc(loadedDoc)
-        setTotalPages(loadedDoc.numPages)
+        setPdfDoc(loaded)
+        setLoadedDocId(targetDocId)
+        setTotalPages(loaded.numPages)
+        setCurrentPage(citedPageNumber > 0 ? citedPageNumber : 1)
         setLoading(false)
       } catch (err) {
         if (!isMounted) return
         console.error('[PDFViewer] Error loading document:', err)
-        setError(`Failed to load PDF document: ${err.message || err}`)
+        setError(`Failed to load document: ${err.message || err}`)
         setLoading(false)
       }
     }
 
-    loadPdfUrl()
+    loadDocument()
 
     return () => {
       isMounted = false
     }
-  }, [citation, userId])
+  }, [targetDocId, userId, isPdf, isOpen])
 
-  // 2. Render Page Canvas & Text Layer when page or scale changes
+  // When activeIndex changes on the same document, update currentPage to citedPage
+  useEffect(() => {
+    if (pdfDoc && citedPageNumber > 0) {
+      setCurrentPage(citedPageNumber)
+    }
+  }, [activeIndex, citedPageNumber, pdfDoc])
+
+  // 2. Render Page Canvas
   useEffect(() => {
     if (!pdfDoc || !isOpen || !isPdf || currentPage < 1 || currentPage > totalPages) {
       return
@@ -156,11 +244,10 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
 
         const canvas = canvasRef.current
         const textLayerDiv = textLayerRef.current
-        if (!canvas || !textLayerDiv) return
+        if (!canvas) return
 
         const viewport = page.getViewport({ scale })
 
-        // High DPI canvas support
         const pixelRatio = window.devicePixelRatio || 1
         canvas.height = viewport.height * pixelRatio
         canvas.width = viewport.width * pixelRatio
@@ -170,7 +257,6 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
         const ctx = canvas.getContext('2d')
         ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0)
 
-        // Render PDF Canvas
         const renderContext = {
           canvasContext: ctx,
           viewport,
@@ -180,65 +266,24 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
         await renderTaskRef.current.promise
         if (isCancelled) return
 
-        // Render Selectable Text Layer
-        textLayerDiv.innerHTML = ''
-        textLayerDiv.style.height = `${viewport.height}px`
-        textLayerDiv.style.width = `${viewport.width}px`
-        textLayerDiv.style.setProperty('--scale-factor', scale)
+        // Render clean selectable text layer
+        if (textLayerDiv) {
+          textLayerDiv.innerHTML = ''
+          textLayerDiv.style.height = `${viewport.height}px`
+          textLayerDiv.style.width = `${viewport.width}px`
+          textLayerDiv.style.setProperty('--scale-factor', scale)
 
-        const textContent = await page.getTextContent()
-        if (isCancelled) return
+          const textContent = await page.getTextContent()
+          if (isCancelled) return
 
-        // Render text items into textLayerDiv
-        if (pdfjsLib.TextLayer) {
-          const textLayer = new pdfjsLib.TextLayer({
-            textContentSource: textContent,
-            container: textLayerDiv,
-            viewport,
-          })
-          await textLayer.render()
-        } else {
-          // Compatibility for direct span placement
-          for (const item of textContent.items) {
-            const span = document.createElement('span')
-            span.textContent = item.str
-            span.style.left = `${item.transform[4] * scale}px`
-            span.style.top = `${viewport.height - item.transform[5] * scale}px`
-            textLayerDiv.appendChild(span)
+          if (pdfjsLib.TextLayer) {
+            const textLayer = new pdfjsLib.TextLayer({
+              textContentSource: textContent,
+              container: textLayerDiv,
+              viewport,
+            })
+            await textLayer.render()
           }
-        }
-
-        // 3. Apply Multi-Evidence Text Highlighting if this is the cited page
-        const isCitedPage = currentPage === Number(initialPage)
-        if (isCitedPage && (citationExcerpt || citation?.evidence_spans?.length > 0)) {
-          // Give DOM a tick to layout spans
-          setTimeout(() => {
-            if (isCancelled) return
-            const result = highlightCitationInTextLayer(textLayerDiv, citation, citation?.aiAnswer)
-            if (result.matchedCount > 0) {
-              const isAll = result.matchedEvidenceSpans >= result.totalEvidenceSpans
-              setHighlightStats({
-                status: isAll ? 'success' : 'partial',
-                totalSpans: result.totalEvidenceSpans,
-                matchedSpans: result.matchedEvidenceSpans,
-                domCount: result.matchedCount,
-              })
-              // Smooth scroll to first highlight
-              result.firstMatchedElement?.scrollIntoView({
-                behavior: 'smooth',
-                block: 'center',
-              })
-            } else {
-              setHighlightStats({
-                status: 'not_found',
-                totalSpans: result.totalEvidenceSpans || 1,
-                matchedSpans: 0,
-                domCount: 0,
-              })
-            }
-          }, 60)
-        } else {
-          setHighlightStats({ status: null, totalSpans: 0, matchedSpans: 0, domCount: 0 })
         }
       } catch (err) {
         if (err?.name === 'RenderingCancelledException') return
@@ -251,7 +296,7 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
     return () => {
       isCancelled = true
     }
-  }, [pdfDoc, currentPage, scale, initialPage, citationExcerpt, isPdf, totalPages])
+  }, [pdfDoc, currentPage, scale, isPdf, totalPages, isOpen])
 
   // Key listeners (Esc to close, Left/Right for pages)
   useEffect(() => {
@@ -260,7 +305,6 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
       if (e.key === 'ArrowLeft') setCurrentPage((p) => Math.max(1, p - 1))
       if (e.key === 'ArrowRight') setCurrentPage((p) => Math.min(totalPages || 1, p + 1))
     }
-
     if (isOpen) {
       window.addEventListener('keydown', handleKeyDown)
       return () => window.removeEventListener('keydown', handleKeyDown)
@@ -271,126 +315,174 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 bg-surface-950/80 backdrop-blur-md">
-        {/* Backdrop click to close */}
-        <div className="absolute inset-0" onClick={onClose} />
-
-        {/* Modal Container */}
+      <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 select-none">
         <motion.div
-          initial={{ opacity: 0, scale: 0.96, y: 10 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.96, y: 10 }}
-          transition={{ duration: 0.2 }}
-          className="relative z-10 w-full max-w-5xl h-[92vh] bg-surface-900 border border-surface-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden text-surface-100"
+          initial={{ opacity: 0, scale: 0.97 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={{ opacity: 0, scale: 0.97 }}
+          transition={{ duration: 0.18, ease: 'easeOut' }}
+          className="bg-surface-900 border border-surface-700/80 rounded-2xl shadow-2xl flex flex-col w-full h-[94vh] max-w-7xl overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
         >
-          {/* Header Controls */}
-          <div className="flex items-center justify-between px-4 py-3 border-b border-surface-800 bg-surface-900/95 flex-wrap gap-2">
-            {/* Title & Document Badge */}
-            <div className="flex items-center gap-2.5 min-w-0 max-w-[40%]">
-              <div className="w-8 h-8 rounded-lg bg-primary-500/10 border border-primary-500/20 flex items-center justify-center flex-shrink-0">
-                <FileText size={16} className="text-primary-400" />
-              </div>
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-surface-100 truncate" title={citation?.file_name}>
-                  {citation?.file_name || 'Document Viewer'}
-                </h3>
-                <p className="text-[11px] text-surface-400 flex items-center gap-1.5">
-                  <span>Cited Source</span>
-                  {citation?.source_index && (
-                    <span className="bg-primary-500/20 text-primary-300 font-mono px-1 rounded text-[10px]">
-                      [{citation.source_index}]
+          {/* ── TOP HEADER / TOOLBAR ─────────────────────────────────── */}
+          <div className="flex items-center justify-between px-4 py-2.5 bg-surface-900 border-b border-surface-800 text-surface-200 gap-3">
+            {/* Left: Document info & Sidebar Toggle */}
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((v) => !v)}
+                className={`p-1.5 rounded-lg border transition-colors ${
+                  sidebarOpen
+                    ? 'bg-primary-500/15 border-primary-500/30 text-primary-400 hover:bg-primary-500/25'
+                    : 'bg-surface-800 border-surface-700 text-surface-400 hover:text-surface-200'
+                }`}
+                title={sidebarOpen ? 'Collapse Citation Panel' : 'Show Citation Panel'}
+              >
+                {sidebarOpen ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
+              </button>
+
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="p-1.5 rounded-lg bg-surface-800 text-primary-400 border border-surface-700/80 flex-shrink-0">
+                  <FileText size={16} />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-xs font-semibold text-surface-100 truncate max-w-[200px] sm:max-w-xs md:max-w-sm" title={fileName}>
+                    {fileName}
+                  </h3>
+                  <div className="flex items-center gap-1.5 text-[10px] text-surface-400">
+                    <span className="inline-flex items-center gap-1 text-primary-400 font-medium">
+                      <Sparkles size={10} /> Option A Citation View
                     </span>
-                  )}
-                  {initialPage && <span>• Page {initialPage}</span>}
-                </p>
+                    {currentCitation?.scope && (
+                      <>
+                        <span>•</span>
+                        <span className="uppercase text-[9px] px-1 rounded bg-surface-800 text-surface-400">
+                          {currentCitation.scope}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
               </div>
+
+              {/* Multi-citation Switcher (if > 1 citation) */}
+              {citationsList.length > 1 && (
+                <div className="hidden lg:flex items-center gap-1 ml-2 px-2 py-0.5 rounded-lg bg-surface-800/90 border border-surface-700/80 text-xs">
+                  <span className="text-[11px] text-surface-400 font-medium">Citation:</span>
+                  <button
+                    type="button"
+                    onClick={handlePrevCitation}
+                    disabled={activeIndex === 0}
+                    className="p-1 rounded hover:bg-surface-700 disabled:opacity-30 disabled:pointer-events-none text-surface-300"
+                    title="Previous Citation"
+                  >
+                    <ChevronLeft size={13} />
+                  </button>
+                  <span className="text-[11px] font-mono text-primary-400 font-semibold px-1">
+                    {activeIndex + 1} / {citationsList.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleNextCitation}
+                    disabled={activeIndex === citationsList.length - 1}
+                    className="p-1 rounded hover:bg-surface-700 disabled:opacity-30 disabled:pointer-events-none text-surface-300"
+                    title="Next Citation"
+                  >
+                    <ChevronRight size={13} />
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* Pagination Controls */}
+            {/* Center: Page Controls (PDF only) */}
             {isPdf && totalPages > 0 && (
-              <div className="flex items-center gap-1 bg-surface-800/80 border border-surface-700 rounded-lg p-0.5">
+              <div className="flex items-center gap-1.5">
                 <button
+                  type="button"
                   onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
                   disabled={currentPage <= 1}
-                  className="p-1 rounded text-surface-300 hover:text-surface-100 hover:bg-surface-700 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+                  className="p-1.5 rounded-lg bg-surface-800/90 border border-surface-700 text-surface-300 hover:text-surface-100 hover:bg-surface-700 disabled:opacity-30 transition-colors"
                   title="Previous Page (Left Arrow)"
                 >
-                  <ChevronLeft size={16} />
+                  <ChevronLeft size={15} />
                 </button>
-                <div className="flex items-center gap-1 px-1.5 text-xs font-medium text-surface-300">
-                  <input
-                    type="number"
-                    min={1}
-                    max={totalPages}
-                    value={currentPage}
-                    onChange={(e) => {
-                      const val = parseInt(e.target.value, 10)
-                      if (!isNaN(val) && val >= 1 && val <= totalPages) {
-                        setCurrentPage(val)
-                      }
-                    }}
-                    className="w-9 text-center bg-surface-900 border border-surface-700 rounded text-primary-400 font-bold focus:outline-none focus:border-primary-500 py-0.5"
-                    title="Jump to page"
-                  />
+                <div className="flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-800/90 border border-surface-700 text-xs font-mono">
+                  <span className="text-surface-100 font-medium">{currentPage}</span>
                   <span className="text-surface-500">/</span>
-                  <span className="pr-1">{totalPages}</span>
+                  <span className="text-surface-400">{totalPages}</span>
                 </div>
                 <button
+                  type="button"
                   onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                   disabled={currentPage >= totalPages}
-                  className="p-1 rounded text-surface-300 hover:text-surface-100 hover:bg-surface-700 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+                  className="p-1.5 rounded-lg bg-surface-800/90 border border-surface-700 text-surface-300 hover:text-surface-100 hover:bg-surface-700 disabled:opacity-30 transition-colors"
                   title="Next Page (Right Arrow)"
                 >
-                  <ChevronRight size={16} />
+                  <ChevronRight size={15} />
                 </button>
+
+                {currentPage !== citedPageNumber && citedPageNumber > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleJumpToCitedPage}
+                    className="hidden sm:inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 hover:bg-amber-500/25 transition-colors font-medium ml-1"
+                    title={`Return to cited Page ${citedPageNumber}`}
+                  >
+                    <span>Jump to Cited Page {citedPageNumber}</span>
+                  </button>
+                )}
               </div>
             )}
 
-            {/* Zoom Controls */}
-            {isPdf && (
-              <div className="flex items-center gap-1 bg-surface-800/80 border border-surface-700 rounded-lg p-0.5">
-                <button
-                  onClick={() => setScale((s) => Math.max(0.6, s - 0.2))}
-                  className="p-1 rounded text-surface-300 hover:text-surface-100 hover:bg-surface-700 transition-colors"
-                  title="Zoom Out"
-                >
-                  <ZoomOut size={15} />
-                </button>
-                <span className="text-[11px] font-mono font-medium text-surface-300 px-1.5 min-w-[42px] text-center">
-                  {Math.round(scale * 100)}%
-                </span>
-                <button
-                  onClick={() => setScale((s) => Math.min(2.5, s + 0.2))}
-                  className="p-1 rounded text-surface-300 hover:text-surface-100 hover:bg-surface-700 transition-colors"
-                  title="Zoom In"
-                >
-                  <ZoomIn size={15} />
-                </button>
-                <button
-                  onClick={() => setScale(1.2)}
-                  className="p-1 rounded text-surface-400 hover:text-surface-200 hover:bg-surface-700 transition-colors text-[10px] font-medium px-1.5"
-                  title="Reset Zoom"
-                >
-                  Reset
-                </button>
-              </div>
-            )}
-
-            {/* Actions: Download & Close */}
+            {/* Right: Zoom controls, Download & Close */}
             <div className="flex items-center gap-1.5">
+              {isPdf && (
+                <div className="hidden md:flex items-center gap-0.5 bg-surface-800/80 border border-surface-700 rounded-lg p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setScale((s) => Math.max(0.6, s - 0.15))}
+                    className="p-1 rounded text-surface-300 hover:text-surface-100 hover:bg-surface-700 transition-colors"
+                    title="Zoom Out"
+                  >
+                    <ZoomOut size={14} />
+                  </button>
+                  <span className="text-[11px] font-mono font-medium text-surface-300 px-1.5 min-w-[38px] text-center">
+                    {Math.round(scale * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setScale((s) => Math.min(2.5, s + 0.15))}
+                    className="p-1 rounded text-surface-300 hover:text-surface-100 hover:bg-surface-700 transition-colors"
+                    title="Zoom In"
+                  >
+                    <ZoomIn size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScale(1.15)}
+                    className="p-1 rounded text-surface-400 hover:text-surface-200 hover:bg-surface-700 transition-colors text-[10px] font-medium px-1.5"
+                    title="Reset Zoom"
+                  >
+                    Reset
+                  </button>
+                </div>
+              )}
+
               {resolvedFileUrl && (
                 <a
                   href={resolvedFileUrl}
-                  download={citation?.file_name || 'document.pdf'}
+                  download={fileName}
                   target="_blank"
                   rel="noreferrer"
                   className="p-1.5 rounded-lg text-surface-400 hover:text-surface-200 hover:bg-surface-800 transition-colors"
-                  title="Download File"
+                  title="Download Document File"
                 >
                   <Download size={16} />
                 </a>
               )}
+
               <button
+                type="button"
                 onClick={onClose}
                 className="p-1.5 rounded-lg text-surface-400 hover:text-surface-100 hover:bg-surface-800 transition-colors"
                 title="Close Viewer (Esc)"
@@ -400,142 +492,270 @@ export function PDFCitationViewerModal({ citation, userId, onClose }) {
             </div>
           </div>
 
-          {/* Highlight Status Notification Banner */}
-          {highlightStats.status === 'success' && (
-            <div className="flex items-center justify-between px-4 py-1.5 bg-amber-500/10 border-b border-amber-500/20 text-amber-300 text-xs">
-              <div className="flex items-center gap-1.5">
-                <Sparkles size={13} className="text-amber-400 flex-shrink-0 animate-pulse" />
-                <span>
-                  {highlightStats.totalSpans > 1
-                    ? `All ${highlightStats.matchedSpans} evidence passages located & highlighted on Page ${currentPage}`
-                    : `Exact source text located & highlighted on Page ${currentPage}`}
-                </span>
-              </div>
-              <span className="text-[11px] text-amber-400/80 font-mono hidden sm:inline">Auto-scrolled into view</span>
-            </div>
-          )}
+          {/* ── SPLIT VIEW BODY ──────────────────────────────────────── */}
+          <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative">
+            {/* ── LEFT PANEL: CITATION SNIPPET CARD ──────────────────── */}
+            <AnimatePresence initial={false}>
+              {sidebarOpen && (
+                <motion.div
+                  initial={{ width: 0, opacity: 0 }}
+                  animate={{ width: 380, opacity: 1 }}
+                  exit={{ width: 0, opacity: 0 }}
+                  transition={{ duration: 0.2, ease: 'easeInOut' }}
+                  className="w-full md:w-[380px] flex-shrink-0 bg-surface-900 border-r border-surface-800 flex flex-col overflow-y-auto select-text shadow-xl z-10"
+                >
+                  <div className="p-4 sm:p-5 space-y-4">
+                    {/* Card Header */}
+                    <div className="flex items-center justify-between pb-3 border-b border-surface-800">
+                      <div className="flex items-center gap-2">
+                        <div className="p-1.5 rounded-lg bg-primary-500/10 text-primary-400 border border-primary-500/20">
+                          <Quote size={15} />
+                        </div>
+                        <div>
+                          <h4 className="text-xs font-bold text-surface-100 tracking-wide">
+                            Verified Citation Excerpt
+                          </h4>
+                          <p className="text-[10px] text-surface-400">
+                            Exact source passage grounding the claim
+                          </p>
+                        </div>
+                      </div>
 
-          {highlightStats.status === 'partial' && (
-            <div className="flex items-center justify-between px-4 py-1.5 bg-amber-500/10 border-b border-amber-500/20 text-amber-300 text-xs">
-              <div className="flex items-center gap-1.5">
-                <Sparkles size={13} className="text-amber-400 flex-shrink-0" />
-                <span>
-                  {highlightStats.matchedSpans} of {highlightStats.totalSpans} evidence passages highlighted on Page {currentPage}
-                </span>
-              </div>
-              <span className="text-[11px] text-amber-400/80 font-mono hidden sm:inline">Auto-scrolled to first match</span>
-            </div>
-          )}
+                      {/* Multi-citation Counter on Mobile / Small */}
+                      {citationsList.length > 1 && (
+                        <div className="flex items-center gap-1 text-[11px] font-mono text-primary-400 bg-surface-800 px-2 py-0.5 rounded-md border border-surface-700">
+                          <span>{activeIndex + 1}</span>
+                          <span className="text-surface-500">/</span>
+                          <span>{citationsList.length}</span>
+                        </div>
+                      )}
+                    </div>
 
-          {highlightStats.status === 'not_found' && (
-            <div className="flex items-center gap-1.5 px-4 py-1.5 bg-surface-800/80 border-b border-surface-700 text-surface-400 text-xs">
-              <AlertCircle size={13} className="flex-shrink-0 text-amber-500" />
-              <span>Opened the cited page, but the source text could not be automatically highlighted.</span>
-            </div>
-          )}
+                    {/* Metadata summary badge */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700/80 text-xs text-surface-300 font-medium">
+                        <BookOpen size={12} className="text-primary-400" />
+                        <span>Target: Page {citedPageNumber}</span>
+                      </div>
 
-          {/* Main Viewer Body */}
-          <div
-            ref={containerRef}
-            className="flex-1 overflow-auto bg-surface-950 p-4 flex items-start justify-center relative select-text"
-          >
-            {/* Loading State */}
-            {loading && (
-              <div className="flex flex-col items-center justify-center my-auto py-20 text-surface-400">
-                <Loader2 size={32} className="animate-spin text-primary-400 mb-3" />
-                <p className="text-sm font-medium">Loading document & verifying authorization...</p>
-                <p className="text-xs text-surface-500 mt-1">Navigating to Page {initialPage}...</p>
-              </div>
-            )}
+                      {currentCitation?.source_index && (
+                        <div className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-primary-500/10 border border-primary-500/25 text-xs text-primary-400 font-semibold">
+                          Source [{currentCitation.source_index}]
+                        </div>
+                      )}
 
-            {/* Error State */}
-            {!loading && error && (
-              <div className="max-w-md my-auto p-6 bg-red-500/10 border border-red-500/20 rounded-2xl text-center">
-                <AlertCircle size={32} className="text-red-400 mx-auto mb-3" />
-                <h4 className="text-sm font-bold text-red-300 mb-1">Unable to Display Document</h4>
-                <p className="text-xs text-red-400/90 leading-relaxed mb-4">{error}</p>
-                {resolvedFileUrl && (
-                  <a
-                    href={resolvedFileUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-500/20 hover:bg-red-500/30 text-red-200 text-xs font-semibold rounded-lg transition-colors"
-                  >
-                    <Download size={13} />
-                    Download File Instead
-                  </a>
-                )}
-              </div>
-            )}
+                      {currentPage !== citedPageNumber && citedPageNumber > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleJumpToCitedPage}
+                          className="inline-flex items-center gap-1 text-xs text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 px-2 py-1 rounded-lg transition-colors font-medium ml-auto"
+                        >
+                          <span>Sync Page</span>
+                          <ArrowRight size={11} />
+                        </button>
+                      )}
+                    </div>
 
-            {/* Non-PDF Fallback */}
-            {!loading && !error && !isPdf && (
-              <div className="max-w-lg my-auto p-6 bg-surface-900 border border-surface-800 rounded-2xl text-center">
-                <FileText size={36} className="text-primary-400 mx-auto mb-3" />
-                <h4 className="text-base font-bold text-surface-100 mb-1">{citation?.file_name}</h4>
-                <p className="text-xs text-surface-400 leading-relaxed mb-4">
-                  Visual page & text highlighting is designed for PDF documents. For Word documents (.docx) or text
-                  files, you can inspect the grounded excerpt below or download the file.
-                </p>
+                    {/* Exact Cited Excerpt Box */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-surface-400 px-0.5">
+                        <span className="uppercase tracking-wider font-semibold text-[10px] text-surface-400">
+                          Source Quotation
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyExcerpt}
+                          className="inline-flex items-center gap-1 text-surface-400 hover:text-surface-200 text-[11px] transition-colors py-0.5 px-1.5 rounded hover:bg-surface-800"
+                          title="Copy quoted text"
+                        >
+                          {copied ? (
+                            <>
+                              <Check size={12} className="text-emerald-400" />
+                              <span className="text-emerald-400 font-medium">Copied!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy size={12} />
+                              <span>Copy Excerpt</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
 
-                {citationExcerpt && (
-                  <div className="text-left bg-surface-950 border border-surface-800 rounded-xl p-3.5 mb-4 max-h-48 overflow-y-auto">
-                    <p className="text-[10px] font-semibold text-primary-400 uppercase tracking-wide mb-1">
-                      Cited Excerpt
-                    </p>
-                    <p className="text-xs text-surface-300 leading-relaxed font-sans">{citationExcerpt}</p>
+                      {citationExcerpt ? (
+                        <div className="relative p-4 rounded-xl bg-surface-950/80 border border-surface-800/90 text-surface-200 text-xs sm:text-[13px] leading-relaxed font-sans shadow-inner group">
+                          {/* Left highlight accent bar */}
+                          <div className="absolute left-0 top-3 bottom-3 w-1 bg-gradient-to-b from-primary-400 to-primary-600 rounded-r" />
+
+                          <div className="pl-2">
+                            <p className="whitespace-pre-wrap select-text">
+                              “
+                              {expandedExcerpt || citationExcerpt.length <= 320
+                                ? citationExcerpt
+                                : `${citationExcerpt.slice(0, 320)}…`}
+                              ”
+                            </p>
+
+                            {citationExcerpt.length > 320 && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedExcerpt((v) => !v)}
+                                className="mt-2 text-[11px] font-semibold text-primary-400 hover:text-primary-300 block transition-colors"
+                              >
+                                {expandedExcerpt ? 'Show less' : 'Show complete excerpt'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="p-4 rounded-xl bg-surface-950/60 border border-surface-800 text-surface-500 text-xs italic">
+                          No direct excerpt text available for this citation. Refer to Page {citedPageNumber} directly.
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Multi-citation Navigation List (if multiple citations) */}
+                    {citationsList.length > 1 && (
+                      <div className="space-y-2 pt-2 border-t border-surface-800">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-surface-400 flex items-center gap-1.5">
+                            <Layers size={11} />
+                            All Citations In This Response ({citationsList.length})
+                          </span>
+                        </div>
+
+                        <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                          {citationsList.map((item, idx) => {
+                            const isSelected = idx === activeIndex
+                            const itemPage = item.page_number || item.page || 1
+                            const itemExcerpt = item.source_text || item.text_preview || ''
+                            return (
+                              <button
+                                key={`cit-${idx}`}
+                                type="button"
+                                onClick={() => setActiveIndex(idx)}
+                                className={`w-full text-left p-2.5 rounded-xl border transition-all text-xs flex items-start gap-2 ${
+                                  isSelected
+                                    ? 'bg-primary-500/10 border-primary-500/40 text-primary-200 shadow-sm'
+                                    : 'bg-surface-950/50 hover:bg-surface-800/60 border-surface-800/80 text-surface-400 hover:text-surface-200'
+                                }`}
+                              >
+                                <span
+                                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded font-bold flex-shrink-0 mt-0.5 ${
+                                    isSelected
+                                      ? 'bg-primary-500/20 text-primary-300 border border-primary-500/30'
+                                      : 'bg-surface-800 text-surface-400'
+                                  }`}
+                                >
+                                  {idx + 1}
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center justify-between text-[11px] font-semibold truncate">
+                                    <span className="truncate">{item.file_name || fileName}</span>
+                                    <span className="text-[10px] font-mono opacity-80 ml-1 flex-shrink-0">
+                                      p.{itemPage}
+                                    </span>
+                                  </div>
+                                  {itemExcerpt && (
+                                    <p className="text-[11px] text-surface-500 truncate mt-0.5 font-normal">
+                                      {itemExcerpt}
+                                    </p>
+                                  )}
+                                </div>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Grounding notice */}
+                    <div className="p-3 rounded-xl bg-surface-950/60 border border-surface-800/80 text-[11px] text-surface-400 flex items-start gap-2">
+                      <Sparkles size={13} className="text-primary-400 flex-shrink-0 mt-0.5" />
+                      <p className="leading-relaxed">
+                        This excerpt is retrieved from verified document chunks and confirmed against original PDF text.
+                      </p>
+                    </div>
                   </div>
-                )}
+                </motion.div>
+              )}
+            </AnimatePresence>
 
-                {resolvedFileUrl && (
-                  <a
-                    href={resolvedFileUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-primary-500 hover:bg-primary-600 text-surface-950 text-xs font-bold rounded-xl transition-colors shadow-lg shadow-primary-500/20"
-                  >
-                    <Download size={14} />
-                    Download File
-                  </a>
-                )}
-              </div>
-            )}
+            {/* ── RIGHT PANEL: PDF CANVAS / VIEWER ───────────────────── */}
+            <div
+              ref={containerRef}
+              className="flex-1 overflow-auto bg-surface-950 p-4 sm:p-6 flex items-start justify-center relative select-text"
+            >
+              {/* Loading State */}
+              {loading && (
+                <div className="flex flex-col items-center justify-center my-auto py-24 text-surface-400">
+                  <Loader2 size={36} className="animate-spin text-primary-400 mb-3" />
+                  <p className="text-sm font-medium text-surface-200">Loading document...</p>
+                  <p className="text-xs text-surface-500 mt-1">Navigating to Page {citedPageNumber}...</p>
+                </div>
+              )}
 
-            {/* PDF Canvas & Text Layer Viewport */}
-            {!loading && !error && isPdf && (
-              <div
-                className="relative bg-white shadow-2xl rounded-sm transition-all duration-150"
-                style={{
-                  minWidth: canvasRef.current?.style.width || '300px',
-                  minHeight: canvasRef.current?.style.height || '400px',
-                }}
-              >
-                {/* PDF Canvas Layer */}
-                <canvas ref={canvasRef} className="block rounded-sm" />
+              {/* Error State */}
+              {!loading && error && (
+                <div className="max-w-md my-auto p-6 bg-red-500/10 border border-red-500/20 rounded-2xl text-center">
+                  <AlertCircle size={32} className="text-red-400 mx-auto mb-3" />
+                  <h4 className="text-sm font-bold text-red-300 mb-1">Unable to Display Document</h4>
+                  <p className="text-xs text-red-400/90 leading-relaxed mb-4">{error}</p>
+                  {resolvedFileUrl && (
+                    <a
+                      href={resolvedFileUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-500/20 hover:bg-red-500/30 text-red-200 text-xs font-semibold rounded-lg transition-colors"
+                    >
+                      <Download size={13} />
+                      Download File Directly
+                    </a>
+                  )}
+                </div>
+              )}
 
-                {/* PDF Selectable Text Layer (Overlaid pixel-perfectly) */}
+              {/* Non-PDF Fallback */}
+              {!loading && !error && !isPdf && (
+                <div className="max-w-lg my-auto p-6 bg-surface-900 border border-surface-800 rounded-2xl text-center">
+                  <FileText size={36} className="text-primary-400 mx-auto mb-3" />
+                  <h4 className="text-base font-bold text-surface-100 mb-1">{fileName}</h4>
+                  <p className="text-xs text-surface-400 leading-relaxed mb-4">
+                    Visual page rendering is optimized for PDF documents. The full cited source excerpt is displayed in
+                    the Citation Snippet Card on the left.
+                  </p>
+                  {resolvedFileUrl && (
+                    <a
+                      href={resolvedFileUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-primary-500 hover:bg-primary-600 text-surface-950 text-xs font-bold rounded-xl transition-colors shadow-lg"
+                    >
+                      <Download size={14} />
+                      Download Document
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {/* PDF Canvas Viewport */}
+              {!loading && !error && isPdf && (
                 <div
-                  ref={textLayerRef}
-                  className="textLayer"
-                />
-              </div>
-            )}
-          </div>
+                  className="relative bg-white shadow-2xl rounded-sm transition-all duration-150 my-auto"
+                  style={{
+                    minWidth: canvasRef.current?.style.width || '300px',
+                    minHeight: canvasRef.current?.style.height || '400px',
+                  }}
+                >
+                  {/* Clean PDF Canvas Layer */}
+                  <canvas ref={canvasRef} className="block rounded-sm" />
 
-          {/* Footer with Excerpt Preview */}
-          {citationExcerpt && (
-            <div className="px-4 py-2.5 border-t border-surface-800 bg-surface-900/90 flex items-start gap-2.5">
-              <div className="w-1.5 h-1.5 rounded-full bg-amber-400 flex-shrink-0 mt-1.5" />
-              <div className="min-w-0 flex-1">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-surface-400">
-                  Grounded Citation Text:
-                </span>
-                <p className="text-xs text-surface-300 font-sans line-clamp-1 italic mt-0.5">
-                  "{citationExcerpt}"
-                </p>
-              </div>
+                  {/* Clean Selectable Text Layer (Native cursor selection, no noisy DOM highlights) */}
+                  <div ref={textLayerRef} className="textLayer" />
+                </div>
+              )}
             </div>
-          )}
+          </div>
         </motion.div>
       </div>
     </AnimatePresence>

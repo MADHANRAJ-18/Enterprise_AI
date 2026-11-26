@@ -1,7 +1,7 @@
 import { NavLink, useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
-  LayoutDashboard, MessageSquare, FileUp, History,
+  LayoutDashboard, MessageSquare, FileUp, GitCompare, History,
   User, Settings, ChevronLeft, ChevronRight, Bot, Zap
 } from 'lucide-react'
 import { useSidebar } from '../../context/SidebarContext'
@@ -10,6 +10,7 @@ const navItems = [
   { to: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
   { to: '/chat', icon: MessageSquare, label: 'AI Chat' },
   { to: '/documents', icon: FileUp, label: 'Documents' },
+  { to: '/compare', icon: GitCompare, label: 'Doc Compare' },
   { to: '/history', icon: History, label: 'History' },
 ]
 

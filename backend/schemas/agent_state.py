@@ -47,7 +47,7 @@ class AgentState(TypedDict, total=False):
     intent:            Optional[str]
 
     retrieval_scope:       Optional[str]
-
+    document_ids:          Optional[List[str]]
     retrieved_chunks:      List[RetrievedChunk]
 
     company_chunks:        List[RetrievedChunk]
@@ -74,6 +74,16 @@ class AgentState(TypedDict, total=False):
 
     metadata:              Dict[str, Any]
 
+    calc_expression:       Optional[str]
+
+    calc_result:           Optional[float]
+
+    calc_error:            Optional[str]
+
+    tool_used:             Optional[str]
+
+    claims:                Optional[List[Dict[str, Any]]]
+
 def make_initial_state(
 
     user_id: str,
@@ -85,24 +95,17 @@ def make_initial_state(
     conversation_id: Optional[str] = None,
 
     retrieval_scope: str = "company",
-
+    document_ids: Optional[List[str]] = None,
     conversation_history: Optional[List[Dict[str, str]]] = None,
-
 ) -> AgentState:
     return AgentState(
-
         user_id=user_id,
-
         company_id=company_id,
-
         conversation_id=conversation_id,
-
         user_query=user_query,
-
         intent=None,
-
         retrieval_scope=retrieval_scope,
-
+        document_ids=document_ids,
         retrieved_chunks=[],
 
         company_chunks=[],
@@ -128,5 +131,14 @@ def make_initial_state(
         errors=[],
 
         metadata={},
+
+        calc_expression=None,
+
+        calc_result=None,
+
+        calc_error=None,
+
+        tool_used=None,
+        claims=[],
 
     )

@@ -211,6 +211,12 @@ async def process_document(
 
         vector_ids = vector_store.add_chunks(doc_id, embeddings, chunk_meta_list)
 
+        try:
+            from processing.bm25_index import get_bm25_index
+            get_bm25_index().add_document(doc_id, chunk_meta_list)
+        except Exception as bm25_err:
+            logger.error("BM25 indexing failed for doc %s: %s", doc_id, bm25_err)
+
         chunk_rows = [
 
             {
@@ -406,6 +412,12 @@ async def deindex_document(doc_id: str, user_id: str) -> tuple[int, int]:
     vectors_removed = vector_store.remove_document(doc_id)
 
     chunks_removed = delete_chunks(doc_id)
+
+    try:
+        from processing.bm25_index import get_bm25_index
+        get_bm25_index().remove_document(doc_id)
+    except Exception as bm25_err:
+        logger.error("BM25 deindex failed for doc %s: %s", doc_id, bm25_err)
 
     _update_status(doc_id, DocumentStatus.UPLOADED)
 

@@ -48,6 +48,13 @@ from models.document import (
 
 )
 
+from schemas.comparison import (
+    DocumentComparisonRequest,
+    DocumentComparisonResponse,
+)
+
+from services.comparison_service import compare_documents
+
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
 @router.post(
@@ -215,6 +222,26 @@ async def list_company_docs(
 
         page_size=page_size,
 
+    )
+
+@router.post(
+    "/compare",
+    response_model=DocumentComparisonResponse,
+    summary="Compare two authorized documents with evidence grounding",
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid comparison request (e.g. comparing identical document)"},
+        403: {"model": ErrorResponse, "description": "Access denied to one or both documents"},
+        404: {"model": ErrorResponse, "description": "Document not found"},
+        422: {"model": ErrorResponse, "description": "Empty document text or extraction failure"},
+    },
+)
+async def compare_docs(
+    payload: DocumentComparisonRequest,
+):
+    return await compare_documents(
+        doc_a_id=payload.document_a_id,
+        doc_b_id=payload.document_b_id,
+        user_id=payload.user_id,
     )
 
 @router.get(

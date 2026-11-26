@@ -14,10 +14,11 @@
  */
 
 import { useState, useEffect, useCallback } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import {
   FileUp, Database, CheckCircle2, Clock, XCircle,
-  TrendingUp, RefreshCw, LayoutGrid
+  TrendingUp, RefreshCw, LayoutGrid, GitCompare
 } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../components/ui/Toast'
@@ -79,6 +80,7 @@ function buildStats(docs) {
 // ── Page ─────────────────────────────────────────────────────
 
 export function DocumentsPage() {
+  const navigate = useNavigate()
   const { user } = useAuth()
   const { showToast, ToastComponent } = useToast()
 
@@ -286,6 +288,15 @@ export function DocumentsPage() {
             </div>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navigate('/compare')}
+              className="text-primary-600 dark:text-primary-400 border-primary-500/30 hover:bg-primary-500/10"
+            >
+              <GitCompare size={14} />
+              Compare Documents
+            </Button>
             <Button
               variant="secondary"
               size="sm"

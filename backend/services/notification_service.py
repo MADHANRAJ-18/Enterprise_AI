@@ -192,32 +192,31 @@ class NotificationService:
         change_type: str,
     ) -> bool:
         """Constructs and sends an enterprise-style transactional email."""
-        subject_verb = "Added" if change_type == "added" else "Updated" if change_type == "updated" else "Removed"
-        subject = f"Company Knowledge {subject_verb}: {file_name}"
+        if change_type == "added":
+            subject = f"New Company Document: {file_name} is now available"
+            action_desc = "has been uploaded and indexed in your Enterprise AI Company Knowledge base"
+        elif change_type == "updated":
+            subject = f"Updated Company Document: {file_name} is now available"
+            action_desc = "has been updated and re-indexed in your Enterprise AI Company Knowledge base"
+        else:
+            subject = f"Company Document Removed: {file_name}"
+            action_desc = "has been removed from your Enterprise AI Company Knowledge base"
 
-        action_desc = (
-            "has been added to Company Knowledge"
-            if change_type == "added"
-            else "has been updated"
-            if change_type == "updated"
-            else "has been removed from Company Knowledge"
-        )
         instruction = (
-            "You can open the Enterprise AI Assistant to review the document."
+            "You can now analyze, query, and compare it in your Enterprise AI Assistant portal."
             if change_type != "removed"
             else "No further action is required."
         )
 
         body_text = (
             f"Hello,\n\n"
-            f"A company document you have access to {action_desc}.\n\n"
-            f"Document:\n{file_name}\n\n"
-            f"Change:\nDocument {change_type}\n\n"
+            f"{file_name} {action_desc}.\n\n"
             f"{instruction}\n\n"
             f"Regards,\n"
-            f"Enterprise AI Assistant"
+            f"Enterprise AI Team"
         )
 
+        subject_verb = None
         body_html = f"""
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; color: #1e293b; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px;">
             <div style="margin-bottom: 20px;">

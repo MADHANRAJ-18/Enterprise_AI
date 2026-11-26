@@ -5,7 +5,8 @@ import {
   Send, Plus, Bot, Paperclip, MessageSquare, Clock,
   Search, AlertCircle, Zap, BookOpen, ChevronDown,
   ChevronUp, Database, ToggleLeft, ToggleRight,
-  X, CheckCircle, Info, Filter, FileText, Loader2, Trash2, RefreshCw
+  X, CheckCircle, Info, Filter, FileText, Loader2, Trash2, RefreshCw,
+  Network, Cpu, GitMerge, FileSearch, Sparkles, BrainCircuit, Square
 } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { Avatar } from '../../components/ui/Avatar'
@@ -13,7 +14,7 @@ import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
 import { Modal } from '../../components/ui/Modal'
 import {
-  sendRAGMessage, sendChatMessage, parseChatFile,
+  sendRAGMessage, sendChatMessage, sendAgentMessage, streamAgentMessage, parseChatFile,
   fetchConversations, fetchMessages,
   createConversation, deleteConversation, appendMessage,
   generateConversationTitle,
@@ -38,7 +39,152 @@ function normaliseMessage(msg) {
   }
 }
 
-// ── Typing indicator ──────────────────────────────────────────
+// ── Conversational / Greeting detection ───────────────────────
+const CONVERSATIONAL_GREETINGS = new Set([
+  'hi', 'hello', 'hey', 'heya', 'hola', 'hi there', 'hello there',
+  'howdy', 'good morning', 'good afternoon', 'good evening',
+  'thanks', 'thank you', 'bye', 'goodbye', 'sup', 'yo',
+  'who are you', 'what can you do', 'help', 'what are you',
+  'how are you', 'nice to meet you', 'greetings', 'test'
+])
+
+function isConversational(text) {
+  if (!text) return true
+  const norm = text.trim().toLowerCase().replace(/[!?.,]/g, '')
+  if (norm.length <= 2) return true
+  if (CONVERSATIONAL_GREETINGS.has(norm)) return true
+  return Array.from(CONVERSATIONAL_GREETINGS).some((g) => norm.startsWith(g + ' '))
+}
+
+// ── Agent step definitions ────────────────────────────────────
+const AGENT_STEPS = [
+  { key: 'coordinator',  label: 'Coordinator',  desc: 'Classifying intent & scope…',    icon: BrainCircuit },
+  { key: 'retrieval',    label: 'Retrieval',     desc: 'Fetching relevant documents…',   icon: FileSearch   },
+  { key: 'analyzing',   label: 'Analyzing',     desc: 'Summarizing & comparing…',       icon: GitMerge     },
+  { key: 'citation',    label: 'Citations',     desc: 'Verifying sources…',             icon: BookOpen     },
+  { key: 'answer',      label: 'Preparing',     desc: 'Generating final answer…',       icon: Sparkles     },
+]
+
+// ── Agent status indicator ──────────────────────────────────
+function AgentStatusIndicator({ step }) {
+  const idx = AGENT_STEPS.findIndex((s) => s.key === step)
+  const current = AGENT_STEPS[Math.max(0, idx)] || AGENT_STEPS[0]
+  const Icon = current.icon
+
+  return (
+    <div className="flex items-start gap-2 mb-4">
+      <div className="w-7 h-7 rounded-full bg-primary-600 flex items-center justify-center flex-shrink-0 mt-0.5">
+        <Bot size={14} className="text-white" />
+      </div>
+      <div className="bg-surface-100 rounded-2xl rounded-bl-sm border border-surface-200 px-4 py-3 min-w-[260px] max-w-xs shadow-sm">
+        {/* Step pills */}
+        <div className="flex items-center gap-1 flex-wrap mb-2.5">
+          {AGENT_STEPS.map((s, i) => {
+            const done    = i < idx
+            const active  = i === idx
+            const pending = i > idx
+            return (
+              <span
+                key={s.key}
+                className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border transition-all duration-300 ${
+                  done    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                  : active ? 'bg-primary-500/20 border-primary-400/50 text-primary-300'
+                  :          'bg-surface-200 border-surface-300/50 text-surface-400'
+                }`}
+              >
+                {done && <CheckCircle size={8} />}
+                {active && (
+                  <motion.span
+                    animate={{ rotate: 360 }}
+                    transition={{ duration: 1.2, repeat: Infinity, ease: 'linear' }}
+                    className="inline-block"
+                  >
+                    <Loader2 size={8} />
+                  </motion.span>
+                )}
+                {s.label}
+              </span>
+            )
+          })}
+        </div>
+        {/* Current step detail */}
+        <div className="flex items-center gap-1.5 text-xs text-surface-500">
+          <motion.div
+            key={current.key}
+            initial={{ opacity: 0, x: -6 }}
+            animate={{ opacity: 1, x: 0 }}
+            className="flex items-center gap-1.5"
+          >
+            <Icon size={12} className="text-primary-400 flex-shrink-0" />
+            <span>{current.desc}</span>
+          </motion.div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ── Streaming answer bubble ──────────────────────────────────
+function StreamingBubble({ content, statusMsg }) {
+  return (
+    <div className="flex items-start gap-2 mb-4">
+      <div className="w-7 h-7 rounded-full bg-primary-600 flex items-center justify-center flex-shrink-0 mt-0.5 shadow-sm">
+        <Bot size={14} className="text-white" />
+      </div>
+      <div className="bg-surface-100 rounded-2xl rounded-bl-sm border border-surface-200 px-4 py-3 max-w-[78%] shadow-sm transition-all duration-200">
+        {/* Live status badge & skeleton while waiting for tokens */}
+        {statusMsg && !content && (
+          <div className="space-y-2.5">
+            <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-primary-500/10 border border-primary-500/20 text-xs font-medium text-primary-400">
+              <motion.span
+                animate={{ rotate: 360 }}
+                transition={{ duration: 1.2, repeat: Infinity, ease: 'linear' }}
+                className="inline-block"
+              >
+                <Loader2 size={12} />
+              </motion.span>
+              <span>{statusMsg}</span>
+            </div>
+            <div className="space-y-1.5 pt-0.5">
+              {[0.85, 0.65, 0.45].map((w, i) => (
+                <div
+                  key={i}
+                  className="h-2.5 bg-surface-200/70 rounded-full animate-pulse"
+                  style={{ width: `${w * 100}%` }}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+        {/* Streamed text so far */}
+        {content && (
+          <div className="text-sm leading-relaxed text-surface-700 whitespace-pre-wrap">
+            {content}
+            <motion.span
+              animate={{ opacity: [1, 0, 1] }}
+              transition={{ duration: 0.8, repeat: Infinity }}
+              className="inline-block w-0.5 h-4 bg-primary-400 ml-0.5 align-text-bottom rounded-full"
+            />
+          </div>
+        )}
+        {/* Skeleton while waiting for initial status */}
+        {!content && !statusMsg && (
+          <div className="space-y-1.5">
+            {[1, 0.75, 0.5].map((w, i) => (
+              <div
+                key={i}
+                className="h-3 bg-surface-200 rounded animate-pulse"
+                style={{ width: `${w * 100}%` }}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ── Simple typing indicator (fallback for non-agent mode) ──────
 function TypingIndicator() {
   return (
     <div className="flex items-end gap-2 mb-4">
@@ -142,10 +288,34 @@ function CitationsPanel({ citations, usedFallback, onCitationClick }) {
 }
 
 // ── Markdown renderer (dark-mode safe) ───────────────────────
-function renderContent(content) {
+// ── Markdown renderer (dark-mode safe) ───────────────────────
+function renderContent(content, citations = []) {
   const lines = content.split('\n')
   const elements = []
   let listItems = []
+  let tableRows = []
+  let inCodeBlock = false
+  let codeBlockLines = []
+  let codeBlockLang = ''
+
+  const flushCodeBlock = (key) => {
+    if (codeBlockLines.length > 0) {
+      elements.push(
+        <div key={`cb-${key}`} className="my-2.5 rounded-xl border border-surface-200 dark:border-surface-700/60 overflow-hidden shadow-xs">
+          {codeBlockLang && (
+            <div className="bg-surface-200/80 dark:bg-surface-800 px-3 py-1 text-[11px] font-mono text-surface-500 border-b border-surface-200 dark:border-surface-700/60 uppercase tracking-wider">
+              {codeBlockLang}
+            </div>
+          )}
+          <pre className="p-3 bg-surface-900 text-surface-100 font-mono text-xs overflow-x-auto leading-relaxed">
+            <code>{codeBlockLines.join('\n')}</code>
+          </pre>
+        </div>
+      )
+      codeBlockLines = []
+      codeBlockLang = ''
+    }
+  }
 
   const flushList = (key) => {
     if (listItems.length > 0) {
@@ -158,28 +328,156 @@ function renderContent(content) {
     }
   }
 
+  const flushTable = (key) => {
+    if (tableRows.length >= 2) {
+      const parseCells = (row) =>
+        row
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|+$/, '')
+          .split('|')
+          .map((c) => c.trim())
+
+      const headerCells = parseCells(tableRows[0])
+      const isSeparator = /^\|?[\s-:]+(\|[\s-:]+)+\|?$/.test(tableRows[1].trim())
+      const bodyRowLines = isSeparator ? tableRows.slice(2) : tableRows.slice(1)
+
+      elements.push(
+        <div key={`tbl-wrap-${key}`} className="overflow-x-auto my-3 rounded-xl border border-surface-200 dark:border-surface-700/60 bg-surface-50/60 dark:bg-surface-800/40 shadow-xs">
+          <table className="w-full text-left text-xs md:text-sm border-collapse">
+            <thead>
+              <tr className="bg-surface-100/80 dark:bg-surface-800 border-b border-surface-200 dark:border-surface-700">
+                {headerCells.map((headerText, hIdx) => (
+                  <th
+                    key={hIdx}
+                    className="px-3.5 py-2.5 font-semibold text-surface-900 dark:text-surface-100 text-xs tracking-wider"
+                    dangerouslySetInnerHTML={{ __html: formatInline(headerText) }}
+                  />
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-surface-200/60 dark:divide-surface-700/40">
+              {bodyRowLines.map((rowLine, rIdx) => {
+                const cells = parseCells(rowLine)
+                return (
+                  <tr
+                    key={rIdx}
+                    className="hover:bg-surface-100/50 dark:hover:bg-surface-700/30 transition-colors"
+                  >
+                    {cells.map((cellText, cIdx) => (
+                      <td
+                        key={cIdx}
+                        className="px-3.5 py-2 text-surface-700 dark:text-surface-300 font-medium align-middle"
+                        dangerouslySetInnerHTML={{ __html: formatInline(cellText) }}
+                      />
+                    ))}
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )
+      tableRows = []
+    } else if (tableRows.length > 0) {
+      tableRows.forEach((r, idx) => {
+        elements.push(
+          <p key={`tbf-${key}-${idx}`} className="mb-1 text-surface-700"
+            dangerouslySetInnerHTML={{ __html: formatInline(r) }} />
+        )
+      })
+      tableRows = []
+    }
+  }
+
   const formatInline = (text) => {
-    // Only handle bold — Gemini no longer inlines [Source N] citations
-    return text.replace(/\*\*(.*?)\*\*/g, '<strong style="font-weight:600;color:inherit;">$1</strong>')
+    // 1. Format bold text **bold**
+    let html = text.replace(/\*\*(.*?)\*\*/g, '<strong style="font-weight:600;color:inherit;">$1</strong>')
+
+    // 2. Format inline code `code`
+    html = html.replace(/`([^`]+)`/g, '<code class="px-1.5 py-0.5 rounded bg-surface-200 text-primary-400 font-mono text-xs border border-surface-300/40">$1</code>')
+
+    // 3. Format inline citations [Source N] or [Source 1, 2] into interactive badge buttons
+    html = html.replace(/\[Sources?\s*([0-9,\s]+)\]/gi, (match, numsPart) => {
+      const nums = numsPart.split(',').map((s) => parseInt(s.trim(), 10)).filter((n) => !isNaN(n))
+      if (nums.length === 0) return match
+
+      return nums.map((num) => {
+        const matching = (citations || []).find((c) => c.source_index === num)
+          || (citations || [])[num - 1]
+          || (citations || [])[0]
+        const file = matching?.file_name || ''
+        const page = (matching?.page_number || matching?.page) ? `p.${matching.page_number || matching.page}` : ''
+        const preview = matching?.source_text || matching?.text_preview || ''
+        const tooltip = file
+          ? `${file}${page ? ` (${page})` : ''}${preview ? `\n\n"${preview.slice(0, 150)}..."` : ''}\n\nClick to view source in document viewer`
+          : `Source ${num} — Click to view in document viewer`
+        const safeTooltip = tooltip.replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+
+        return `<button type="button" data-source-index="${num}" title="${safeTooltip}" class="inline-flex items-center gap-1 mx-0.5 px-1.5 py-0.5 text-[11px] font-semibold text-primary-400 bg-primary-500/10 hover:bg-primary-500/25 active:scale-95 border border-primary-500/30 hover:border-primary-400 rounded-md cursor-pointer transition-all duration-150 align-baseline select-none shadow-xs hover:shadow-sm"><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="opacity-75"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg><span>Source ${num}</span></button>`
+      }).join(' ')
+    })
+
+    return html
   }
 
   lines.forEach((line, i) => {
     const trimmed = line.trim()
 
+    // Fenced code blocks
+    if (trimmed.startsWith('```')) {
+      flushList(i)
+      flushTable(i)
+      if (inCodeBlock) {
+        flushCodeBlock(i)
+        inCodeBlock = false
+      } else {
+        inCodeBlock = true
+        codeBlockLang = trimmed.slice(3).trim()
+        codeBlockLines = []
+      }
+      return
+    }
+
+    if (inCodeBlock) {
+      codeBlockLines.push(line)
+      return
+    }
+
     if (!trimmed) {
       flushList(i)
+      flushTable(i)
       elements.push(<div key={`sp-${i}`} className="h-1" />)
       return
     }
 
-    // Headings
-    if (/^#{1,3}\s/.test(trimmed)) {
+    // Markdown tables
+    if (trimmed.startsWith('|') || (tableRows.length > 0 && trimmed.includes('|'))) {
       flushList(i)
-      const text = trimmed.replace(/^#+\s/, '')
+      tableRows.push(trimmed)
+      return
+    }
+    flushTable(i)
+
+    // Headings: #, ##, ###, ####, #####, ######
+    if (/^#{1,6}\s/.test(trimmed)) {
+      flushList(i)
+      const level = trimmed.match(/^(#+)/)[1].length
+      const text = trimmed.replace(/^#+\s+/, '')
+      const sizeClass = level <= 2
+        ? 'text-sm font-bold text-surface-900 mt-3 mb-1'
+        : 'text-xs font-semibold text-surface-800 mt-2 mb-0.5'
       elements.push(
-        <p key={i} className="font-semibold text-surface-900 mt-2 mb-0.5 text-sm"
+        <p key={i} className={sizeClass}
           dangerouslySetInnerHTML={{ __html: formatInline(text) }} />
       )
+      return
+    }
+
+    // Horizontal rule: ---, ***, ___
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushList(i)
+      elements.push(<hr key={i} className="border-surface-200 my-2" />)
       return
     }
 
@@ -196,9 +494,10 @@ function renderContent(content) {
     // Numbered lists: 1. text
     if (/^\d+\.\s+/.test(trimmed)) {
       flushList(i)
+      const numText = trimmed.replace(/^\d+\.\s+/, '')
       elements.push(
         <p key={i} className="mb-0.5 ml-1 text-surface-700"
-          dangerouslySetInnerHTML={{ __html: formatInline(trimmed) }} />
+          dangerouslySetInnerHTML={{ __html: formatInline(numText) }} />
       )
       return
     }
@@ -212,6 +511,8 @@ function renderContent(content) {
   })
 
   flushList('end')
+  flushTable('end')
+  flushCodeBlock('end')
   return elements
 }
 
@@ -234,11 +535,26 @@ function MessageBubble({ msg, userName, userAvatar, onCitationClick }) {
       )}
 
       <div className={`max-w-[78%] flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-        <div className={`px-4 py-3 rounded-2xl text-sm leading-relaxed ${
-          isUser
-            ? 'bg-primary-600 text-white rounded-br-sm'
-            : 'bg-surface-100 border border-surface-200 rounded-bl-sm shadow-sm'
-        }`}>
+        <div
+          onClick={(e) => {
+            const btn = e.target.closest('[data-source-index]')
+            if (btn) {
+              e.stopPropagation()
+              const srcIdx = parseInt(btn.getAttribute('data-source-index'), 10)
+              const matching = (msg.citations || []).find((c) => c.source_index === srcIdx)
+                || (msg.citations || [])[srcIdx - 1]
+                || (msg.citations || [])[0]
+              if (matching && onCitationClick) {
+                onCitationClick(matching)
+              }
+            }
+          }}
+          className={`px-4 py-3 rounded-2xl text-sm leading-relaxed ${
+            isUser
+              ? 'bg-primary-600 text-white rounded-br-sm'
+              : 'bg-surface-100 border border-surface-200 rounded-bl-sm shadow-sm'
+          }`}
+        >
           {isUser ? (
             <div className="space-y-1.5">
               {msg.attachments && msg.attachments.length > 0 && (
@@ -262,7 +578,7 @@ function MessageBubble({ msg, userName, userAvatar, onCitationClick }) {
               <p className="text-white">{msg.content}</p>
             </div>
           ) : (
-            renderContent(msg.content)
+            renderContent(msg.content, msg.citations)
           )}
         </div>
 
@@ -539,7 +855,7 @@ function ErrorBanner({ message, onDismiss }) {
 
 // ── Main ChatPage ─────────────────────────────────────────────
 export function ChatPage() {
-  const { user, getUserDisplayName, getUserAvatar } = useAuth()
+  const { user, getUserDisplayName, getUserAvatar, companyId } = useAuth()
   const { conversationId: urlConvId } = useParams()
   const navigate = useNavigate()
 
@@ -556,11 +872,24 @@ export function ChatPage() {
   // ── Input / typing ────────────────────────────────────────────
   const [input, setInput]           = useState('')
   const [isTyping, setIsTyping]     = useState(false)
+  const [agentStep, setAgentStep]   = useState(null)   // current agent pipeline step
+  const [workflowPath, setWorkflowPath] = useState([]) // completed workflow path
   const [searchQuery, setSearchQuery] = useState('')
   const [error, setError]           = useState(null)
 
+  // ── Streaming state ───────────────────────────────────────────
+  const [streamingContent, setStreamingContent] = useState('')   // accumulated token text
+  const [streamingStatus, setStreamingStatus]   = useState('')   // live status message
+  const abortControllerRef = useRef(null)                        // for Stop Generating
+  const isGreetingQueryRef  = useRef(false)                       // true when current query is conversational
+
   // ── Citations & PDF Viewer ──────────────────────────────────
   const [selectedCitation, setSelectedCitation] = useState(null)
+
+  // ── Cleanup streaming on unmount ──────────────────────────────
+  useEffect(() => {
+    return () => { abortControllerRef.current?.abort() }
+  }, [])
 
   // ── RAG / doc controls ────────────────────────────────────────
   const [ragEnabled, setRagEnabled]             = useState(true)
@@ -678,7 +1007,7 @@ export function ChatPage() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, isTyping])
+  }, [messages, isTyping, streamingContent])
 
   const toggleDocId = (id) => {
     setSelectedDocIds((prev) =>
@@ -776,91 +1105,237 @@ export function ChatPage() {
       let aiMsg
 
       if (ragEnabled) {
-        // /api/rag/chat auto-persists both messages in the backend
-        const data = await sendRAGMessage(userText, {
-          document_ids: selectedDocIds.length > 0 ? selectedDocIds : null,
-          conversation_history: history.map((m) => ({
-            role:    m.role === 'assistant' ? 'model' : m.role,
-            content: m.content,
-          })),
-          attachments: currentAtts.length > 0 ? currentAtts : null,
-        })
-        aiMsg = {
-          id:             `ai-${Date.now()}`,
-          role:           'assistant',
-          content:        data.answer,
-          timestamp:      data.timestamp || new Date().toISOString(),
-          model:          data.model,
-          processingTime: data.processing_time?.toFixed(2),
-          ragEnabled:     true,
-          citations:      data.citations || [],
-          usedFallback:   data.used_fallback || false,
-          attachments:    [],
-        }
-      } else {
-        const data = await sendChatMessage(userText, history, {
-          attachments: currentAtts.length > 0 ? currentAtts : null,
-        })
-        aiMsg = {
-          id:             `ai-${Date.now()}`,
-          role:           'assistant',
-          content:        data.response,
-          timestamp:      data.timestamp || new Date().toISOString(),
-          model:          data.model,
-          processingTime: data.processing_time?.toFixed(2),
-          ragEnabled:     false,
-          citations:      [],
-          usedFallback:   false,
-          attachments:    [],
-        }
-      }
+        // Multi-agent pipeline: LangGraph orchestrated
+        const isGreetingMsg = isConversational(userText)
+        isGreetingQueryRef.current = isGreetingMsg
 
-      setIsTyping(false)
-      setMessages((prev) => [...prev, aiMsg])
+        // Create abort controller so the user can Stop Generating
+        const aborter = new AbortController()
+        abortControllerRef.current = aborter
 
-      // Persist messages in database (non-blocking for UI)
-      if (user?.id && convId) {
-        appendMessage(convId, user.id, 'user', userText).catch((err) =>
-          console.warn('Failed to persist user message:', err)
-        )
-        appendMessage(convId, user.id, 'assistant', aiMsg.content, aiMsg.citations).catch((err) =>
-          console.warn('Failed to persist assistant message:', err)
-        )
+        // Reset streaming state
+        setStreamingContent('')
+        setStreamingStatus('')
 
-        // Dynamically name or re-name the chat with LLM if title is generic
-        const normMsg = userText.trim().toLowerCase().replace(/[!?.,]/g, '')
-        const isNotJustGreeting = !['hi', 'hello', 'hey', 'heya', 'howdy', 'good morning', 'good afternoon', 'good evening', 'thanks', 'thank you'].includes(normMsg) && userText.trim().length > 3
+        try {
+          await streamAgentMessage(userText, {
+            user_id:              user?.id              || 'anonymous',
+            company_id:           companyId             || user?.id || 'default',
+            conversation_id:      convId               || null,
+            scope:                'company',
+            document_ids:         selectedDocIds.length > 0 ? selectedDocIds : null,
+            conversation_history: history.map((m) => ({
+              role:    m.role === 'assistant' ? 'assistant' : m.role,
+              content: m.content,
+            })),
+            signal: aborter.signal,
 
-        if ((isNewConv || isGenericTitle) && isNotJustGreeting) {
-          generateConversationTitle(convId, user.id, userText)
-            .then((res) => {
-              if (res?.title) {
-                setConversations((prev) =>
-                  prev.map((c) => (c.id === convId ? { ...c, title: res.title } : c))
-                )
+            onStatus: (step, msg) => {
+              if (!isGreetingMsg) {
+                setAgentStep(step)
+                setStreamingStatus(msg)
               }
+            },
+
+            onToken: (text) => {
+              setStreamingContent((prev) => prev + text)
+              setStreamingStatus('')          // hide status once tokens start
+              setAgentStep(null)
+            },
+
+            onCitations: (cits) => {
+              // Store citations temporarily in a ref so onDone can use them
+              abortControllerRef._citations = cits
+            },
+
+            onDone: (meta) => {
+              const rawCitations = abortControllerRef._citations || []
+              const isConversationalResult = meta.intent === 'conversational' || isGreetingMsg
+              setWorkflowPath(isConversationalResult ? [] : (meta.workflow_path || []))
+              setAgentStep(null)
+              setStreamingStatus('')
+
+              // Use the accumulated streaming content as the final answer
+              setStreamingContent((accumulated) => {
+                const finalAnswer = accumulated
+
+                const aiMsg = {
+                  id:             `ai-${Date.now()}`,
+                  role:           'assistant',
+                  content:        finalAnswer,
+                  timestamp:      new Date().toISOString(),
+                  model:          meta.model,
+                  processingTime: null,
+                  ragEnabled:     !isConversationalResult,
+                  citations:      rawCitations,
+                  usedFallback:   !isConversationalResult && !finalAnswer,
+                  attachments:    [],
+                  intent:         meta.intent,
+                  workflowPath:   isConversationalResult ? [] : (meta.workflow_path || []),
+                  conversation_id: meta.conversation_id,
+                }
+
+                setIsTyping(false)
+                isGreetingQueryRef.current = false
+                setStreamingContent('')
+                setMessages((prev) => [...prev, aiMsg])
+
+                // Dynamic conversation ID from the stream response
+                if (meta.conversation_id && !convId) {
+                  skipFetchConvIdRef.current = meta.conversation_id
+                  setSelectedConvId(meta.conversation_id)
+                  navigate(`/chat/${meta.conversation_id}`, { replace: true })
+                }
+
+                // Title generation
+                const resolvedConvId = meta.conversation_id || convId
+                if (resolvedConvId) {
+                  const normMsg = userText.trim().toLowerCase().replace(/[!?.,]/g, '')
+                  const isNotJustGreeting = !['hi', 'hello', 'hey', 'heya', 'howdy', 'good morning', 'good afternoon', 'good evening', 'thanks', 'thank you'].includes(normMsg) && userText.trim().length > 3
+                  if ((isNewConv || isGenericTitle) && isNotJustGreeting) {
+                    generateConversationTitle(resolvedConvId, user.id, userText)
+                      .then((res) => {
+                        if (res?.title) {
+                          setConversations((prev) =>
+                            prev.map((c) => (c.id === resolvedConvId ? { ...c, title: res.title } : c))
+                          )
+                        }
+                      })
+                      .catch((err) => console.warn('Dynamic title generation skipped:', err))
+                  }
+
+                  setConversations((prev) =>
+                    prev.map((c) =>
+                      c.id === resolvedConvId ? { ...c, updated_at: new Date().toISOString() } : c
+                    )
+                  )
+                }
+
+                return ''
+              })
+            },
+
+            onError: (errMsg) => {
+              setIsTyping(false)
+              setAgentStep(null)
+              setStreamingContent('')
+              setStreamingStatus('')
+              setError(errMsg || 'Streaming failed. Please try again.')
+              setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id))
+              setInput(userText)
+              setAttachments(currentAtts)
+            },
+          })
+        } catch (streamErr) {
+          if (streamErr.name !== 'AbortError') {
+            setIsTyping(false)
+            setStreamingContent('')
+            setStreamingStatus('')
+            setAgentStep(null)
+            setError(streamErr.message || 'Streaming error.')
+            setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id))
+            setInput(userText)
+            setAttachments(currentAtts)
+          } else {
+            // Aborted — show whatever was accumulated so far as the final message
+            setIsTyping(false)
+            setAgentStep(null)
+            setStreamingStatus('')
+            setStreamingContent((accumulated) => {
+              if (accumulated) {
+                setMessages((prev) => [...prev, {
+                  id:          `ai-${Date.now()}`,
+                  role:        'assistant',
+                  content:     accumulated + ' _(stopped)_',
+                  timestamp:   new Date().toISOString(),
+                  ragEnabled:  false,
+                  citations:   [],
+                  attachments: [],
+                }])
+              } else {
+                setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id))
+              }
+              return ''
             })
-            .catch((err) => console.warn('Dynamic title generation skipped:', err))
+          }
+        } finally {
+          abortControllerRef.current = null
+        }
+
+        // Early return — streaming callbacks handle everything above
+        return
+      } else {
+        // ── Direct (no-RAG) chat path ─────────────────────────────
+        let aiMsg
+        try {
+          const data = await sendChatMessage(userText, history, {
+            attachments: currentAtts.length > 0 ? currentAtts : null,
+          })
+          aiMsg = {
+            id:             `ai-${Date.now()}`,
+            role:           'assistant',
+            content:        data.response,
+            timestamp:      data.timestamp || new Date().toISOString(),
+            model:          data.model,
+            processingTime: data.processing_time?.toFixed(2),
+            ragEnabled:     false,
+            citations:      [],
+            usedFallback:   false,
+            attachments:    [],
+          }
+        } catch (err) {
+          setIsTyping(false)
+          setError(err.message || 'An unexpected error occurred.')
+          setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id))
+          setInput(userText)
+          setAttachments(currentAtts)
+          return
+        }
+
+        setIsTyping(false)
+        setMessages((prev) => [...prev, aiMsg])
+
+        // Persist for non-RAG path
+        if (user?.id && convId) {
+          appendMessage(convId, user.id, 'user', userText).catch((err) =>
+            console.warn('Failed to persist user message:', err)
+          )
+          appendMessage(convId, user.id, 'assistant', aiMsg.content, aiMsg.citations).catch((err) =>
+            console.warn('Failed to persist assistant message:', err)
+          )
+
+          const normMsg = userText.trim().toLowerCase().replace(/[!?.,]/g, '')
+          const isNotJustGreeting = !['hi', 'hello', 'hey', 'heya', 'howdy', 'good morning', 'good afternoon', 'good evening', 'thanks', 'thank you'].includes(normMsg) && userText.trim().length > 3
+          if ((isNewConv || isGenericTitle) && isNotJustGreeting) {
+            generateConversationTitle(convId, user.id, userText)
+              .then((res) => {
+                if (res?.title) {
+                  setConversations((prev) =>
+                    prev.map((c) => (c.id === convId ? { ...c, title: res.title } : c))
+                  )
+                }
+              })
+              .catch((err) => console.warn('Dynamic title generation skipped:', err))
+          }
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId ? { ...c, updated_at: new Date().toISOString() } : c
+            )
+          )
         }
       }
-
-      // Update sidebar preview + bump updated_at locally
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === convId
-            ? { ...c, updated_at: new Date().toISOString() }
-            : c
-        )
-      )
-    } catch (err) {
+    } catch (outerErr) {
+      // Catch-all for unexpected errors in the outer try block
       setIsTyping(false)
-      setError(err.message || 'An unexpected error occurred.')
-      // Roll back optimistic user message
+      setStreamingContent('')
+      setStreamingStatus('')
+      setAgentStep(null)
+      setError(outerErr.message || 'An unexpected error occurred.')
       setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id))
       setInput(userText)
       setAttachments(currentAtts)
     }
-  }, [input, attachments, isTyping, messages, selectedConvId, ragEnabled, selectedDocIds, user?.id, navigate])
+  }, [input, attachments, isTyping, messages, selectedConvId, ragEnabled, selectedDocIds, user?.id, companyId, navigate, conversations])
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1000,7 +1475,16 @@ export function ChatPage() {
               <p className="text-sm font-semibold text-surface-900">{selectedConv?.title || 'New Conversation'}</p>
               <p className="text-xs text-surface-500 flex items-center gap-1">
                 <Zap size={10} className="text-emerald-400" />
-                Enterprise AI · {messages.length} messages
+                {ragEnabled ? (
+                  <>
+                    Multi-Agent AI
+                    {workflowPath.length > 0 && (
+                      <span className="ml-1 text-[10px] text-primary-400 bg-primary-500/10 border border-primary-500/20 px-1.5 py-0.5 rounded font-medium">
+                        {workflowPath.join(' → ')}
+                      </span>
+                    )}
+                  </>
+                ) : 'Enterprise AI'} · {messages.length} messages
               </p>
             </div>
           </div>
@@ -1109,7 +1593,13 @@ export function ChatPage() {
             />
           ))}
 
-          {isTyping && <TypingIndicator />}
+          {isTyping && ragEnabled && !isGreetingQueryRef.current && (
+            <StreamingBubble
+              content={streamingContent}
+              statusMsg={streamingStatus}
+            />
+          )}
+          {isTyping && (!ragEnabled || isGreetingQueryRef.current) && <TypingIndicator />}
           <div ref={messagesEndRef} />
         </div>
 
@@ -1124,6 +1614,18 @@ export function ChatPage() {
 
         {/* Input area */}
         <div className="p-4 bg-surface-50 border-t border-surface-200">
+          {/* Stop Generating button — shown while streaming */}
+          {isTyping && ragEnabled && (
+            <div className="flex justify-center mb-3">
+              <button
+                onClick={() => abortControllerRef.current?.abort()}
+                className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 hover:text-red-300 transition-all shadow-sm"
+              >
+                <Square size={12} className="fill-current" />
+                Stop Generating
+              </button>
+            </div>
+          )}
           {ragEnabled && (
             <div className="flex items-center gap-2 mb-2.5 flex-wrap text-[11px]">
               <span className="font-semibold text-primary-400 flex items-center gap-1">

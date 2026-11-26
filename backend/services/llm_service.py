@@ -14,7 +14,7 @@ from typing import Optional, List, Dict, Any, Union
 
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,7 @@ GEMINI_API_KEY   = os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY"
 
 GROQ_API_KEY     = os.getenv("GROQ_API_KEY", "")
 
-LLM_MODEL        = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+LLM_MODEL        = os.getenv("LLM_MODEL", "gemini-flash-lite-latest")
 
 LLM_TEMPERATURE  = float(os.getenv("LLM_TEMPERATURE", "0.7"))
 
@@ -174,10 +174,10 @@ class GeminiLLMService:
 
             )
 
-        self._model_name = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+        self._model_name = os.getenv("LLM_MODEL", "gemini-flash-lite-latest")
 
         if self._model_name.startswith("llama"):
-            self._model_name = "gemini-2.5-flash"
+            self._model_name = "gemini-flash-lite-latest"
 
         self._client: Any = None
         self._sdk_mode: Optional[str] = None
@@ -233,6 +233,8 @@ class GeminiLLMService:
 
         attachments: Optional[list] = None,
 
+        json_mode: bool = False,
+
     ) -> LLMResponse:
         if not user_prompt or not user_prompt.strip():
             raise ValueError("user_prompt cannot be empty.")
@@ -263,6 +265,8 @@ class GeminiLLMService:
             system_prompt=system_prompt,
 
             history=conversation_history or [],
+
+            json_mode=json_mode,
 
         )
 
@@ -329,16 +333,18 @@ class GeminiLLMService:
 
         history: list,
 
+        json_mode: bool = False,
+
     ) -> tuple[str, dict, str]:
         wait = LLM_RETRY_WAIT
 
         for attempt in range(1, LLM_RETRY_MAX + 1):
             try:
                 if self._sdk_mode == "google-genai":
-                    return await self._single_call_genai(prompt_str, system_prompt, history)
+                    return await self._single_call_genai(prompt_str, system_prompt, history, json_mode=json_mode)
 
                 else:
-                    return await self._single_call_openai(prompt_str, system_prompt, history)
+                    return await self._single_call_openai(prompt_str, system_prompt, history, json_mode=json_mode)
 
             except TimeoutError:
                 logger.error("Gemini call timed out after %ds (attempt %d/%d)", LLM_TIMEOUT, attempt, LLM_RETRY_MAX)
@@ -348,25 +354,17 @@ class GeminiLLMService:
             except Exception as exc:
                 err = str(exc).lower()
 
-                is_rate_limit = any(
-
+                is_transient = any(
                     kw in err
-
-                    for kw in ("429", "quota", "rate limit", "resource exhausted", "too many")
-
+                    for kw in ("429", "503", "unavailable", "high demand", "quota", "rate limit", "resource exhausted", "too many")
                 )
 
-                if is_rate_limit and attempt < LLM_RETRY_MAX:
+                if is_transient and attempt < LLM_RETRY_MAX:
                     logger.warning(
-
-                        "Gemini rate limit (attempt %d/%d) — retrying in %.1fs: %s",
-
+                        "Gemini transient error (attempt %d/%d) — retrying in %.1fs: %s",
                         attempt, LLM_RETRY_MAX, wait, exc,
-
                     )
-
                     await asyncio.sleep(wait)
-
                     wait *= 2
 
                 else:
@@ -385,6 +383,8 @@ class GeminiLLMService:
         system_prompt: Optional[str],
 
         history: list,
+
+        json_mode: bool = False,
 
     ) -> tuple[str, dict, str]:
         from google.genai import types  # type: ignore
@@ -428,6 +428,8 @@ class GeminiLLMService:
             temperature=LLM_TEMPERATURE,
 
             max_output_tokens=LLM_MAX_TOKENS,
+
+            response_mime_type="application/json" if json_mode else None,
 
         )
 
@@ -484,6 +486,8 @@ class GeminiLLMService:
 
         history: list,
 
+        json_mode: bool = False,
+
     ) -> tuple[str, dict, str]:
         sys_inst = system_prompt.strip() if system_prompt and system_prompt.strip() else DEFAULT_SYSTEM_PROMPT
 
@@ -530,6 +534,8 @@ class GeminiLLMService:
 
                     max_tokens=LLM_MAX_TOKENS,
 
+                    response_format={"type": "json_object"} if json_mode else None,
+
                 ),
 
                 timeout=LLM_TIMEOUT,
@@ -569,10 +575,10 @@ class GroqLLMService:
 
             )
 
-        self._model_name = os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
+        self._model_name = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
 
         if self._model_name.startswith("gemini"):
-            self._model_name = "llama-3.3-70b-versatile"
+            self._model_name = "openai/gpt-oss-120b"
 
         self._client = None
 
@@ -626,6 +632,8 @@ class GroqLLMService:
 
         attachments: Optional[list] = None,
 
+        json_mode: bool = False,
+
     ) -> LLMResponse:
         if not user_prompt or not user_prompt.strip():
             raise ValueError("user_prompt cannot be empty.")
@@ -656,6 +664,8 @@ class GroqLLMService:
             system_prompt=system_prompt,
 
             history=conversation_history or [],
+
+            json_mode=json_mode,
 
         )
 
@@ -722,12 +732,14 @@ class GroqLLMService:
 
         history: list,
 
+        json_mode: bool = False,
+
     ) -> tuple[str, dict, str]:
         wait = LLM_RETRY_WAIT
 
         for attempt in range(1, LLM_RETRY_MAX + 1):
             try:
-                return await self._single_call(prompt, system_prompt, history)
+                return await self._single_call(prompt, system_prompt, history, json_mode=json_mode)
 
             except TimeoutError:
                 logger.error("Groq call timed out after %ds (attempt %d/%d)", LLM_TIMEOUT, attempt, LLM_RETRY_MAX)
@@ -775,6 +787,8 @@ class GroqLLMService:
 
         history: list,
 
+        json_mode: bool = False,
+
     ) -> tuple[str, dict, str]:
         if self._client is None:
             raise RuntimeError("GROQ_API_KEY is not configured or client failed to initialize.")
@@ -820,6 +834,8 @@ class GroqLLMService:
                     temperature=LLM_TEMPERATURE,
 
                     max_tokens=LLM_MAX_TOKENS,
+
+                    response_format={"type": "json_object"} if json_mode else None,
 
                 ),
 
